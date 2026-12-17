@@ -250,6 +250,33 @@ def as_filename_date(value):
     return parsed.strftime("%d-%m-%Y")
 
 
+def parse_date_flexible(value):
+    """Try multiple ways to parse a date string."""
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return None
+    if isinstance(value, (datetime, date, pd.Timestamp)):
+        return pd.to_datetime(value).date()
+    text = str(value).strip()
+    if not text:
+        return None
+    # Common formats
+    for fmt in [
+        "%b %d, %Y", "%B %d, %Y", "%d-%m-%Y", "%m-%d-%Y",
+        "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d %b %Y", "%d %B %Y"
+    ]:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except Exception:
+            pass
+    # Fallback
+    parsed = pd.to_datetime(text, errors="coerce", dayfirst=True)
+    if pd.isna(parsed):
+        parsed = pd.to_datetime(text, errors="coerce", dayfirst=False)
+    if pd.isna(parsed):
+        return None
+    return parsed.date()
+
+
 def apply_excel_totals(ws, header_row, data_start, data_end, sum_columns,
                        ratio_pairs=None, max_columns=None, sumif_rules=None):
     last_data = data_end - 1
@@ -352,6 +379,50 @@ def compute_creative_ctr(df):
     return pd.Series(ctr, index=df.index)
 
 
+def extract_gam_date_range(gam_bytes, log=print):
+    """
+    Extract Date range from GAM file (usually in Properties or header rows).
+    Returns (start_date, end_date) or (None, None)
+    """
+    if gam_bytes is None:
+        return None, None
+
+    try:
+        xl = pd.ExcelFile(io.BytesIO(gam_bytes))
+        # Try Properties sheet first, then any sheet
+        sheets_to_try = []
+        for name in xl.sheet_names:
+            if "propert" in name.lower():
+                sheets_to_try.insert(0, name)
+            else:
+                sheets_to_try.append(name)
+
+        for sheet_name in sheets_to_try:
+            try:
+                # Read first 15 rows without header
+                df_raw = pd.read_excel(io.BytesIO(gam_bytes), sheet_name=sheet_name, header=None, nrows=15)
+                for r in range(len(df_raw)):
+                    for c in range(min(5, df_raw.shape[1])):
+                        cell_val = str(df_raw.iloc[r, c]).strip().lower() if pd.notna(df_raw.iloc[r, c]) else ""
+                        if "date range" in cell_val:
+                            # Value is usually in the next column
+                            if c + 1 < df_raw.shape[1]:
+                                range_text = str(df_raw.iloc[r, c + 1]).strip()
+                                if " - " in range_text:
+                                    parts = range_text.split(" - ")
+                                    if len(parts) == 2:
+                                        start_d = parse_date_flexible(parts[0].strip())
+                                        end_d = parse_date_flexible(parts[1].strip())
+                                        if start_d and end_d:
+                                            log(f"GAM Date range found: {start_d} to {end_d}")
+                                            return start_d, end_d
+            except Exception:
+                continue
+    except Exception as e:
+        log(f"Could not extract GAM date range: {e}")
+    return None, None
+
+
 def process_gam_file(gam_bytes, log=print):
     """
     Process GAM export from the sheet named "Ad Manager Report".
@@ -359,6 +430,7 @@ def process_gam_file(gam_bytes, log=print):
     - Pivot each dimension
     - Rename: Ad server impressions → Impressions, Ad server clicks → Clicks
     - CTR = Clicks / Impressions
+    - Sort Highest → Lowest by Impressions
     """
     empty_device = pd.DataFrame({"Device": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
     empty_country = pd.DataFrame({"Country": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
@@ -377,7 +449,6 @@ def process_gam_file(gam_bytes, log=print):
                 sheet_name = name
                 break
         if sheet_name is None:
-            # fallback to first sheet if exact name not found
             sheet_name = xl.sheet_names[0]
             log(f'Warning: Sheet "Ad Manager Report" not found. Using first sheet: "{sheet_name}"')
         else:
@@ -423,7 +494,6 @@ def process_gam_file(gam_bytes, log=print):
     for col in [device_col, country_col, region_col]:
         if col is not None and col in df.columns:
             df[col] = df[col].astype("string").str.strip()
-            # Treat empty string, None, NaN as missing
             mask_empty = df[col].isna() | (df[col] == "") | (df[col].str.lower() == "nan")
             df.loc[mask_empty, col] = "N/A"
 
@@ -439,8 +509,10 @@ def process_gam_file(gam_bytes, log=print):
             .agg({imps_col: "sum", clicks_col: "sum"})
             .rename(columns={dim_col: dim_name, imps_col: "Impressions", clicks_col: "Clicks"})
         )
-        # Keep "N/A" rows
         grouped["CTR"] = safe_ratio_zero(grouped["Clicks"], grouped["Impressions"])
+
+        # Sort Highest → Lowest by Impressions (before adding Total)
+        grouped = grouped.sort_values(by="Impressions", ascending=False).reset_index(drop=True)
 
         # Total row
         total = {
@@ -695,7 +767,7 @@ def build_report(file_bytes, currency_choice="1", gam_bytes=None, log=print):
         has_podcast = False
     log(f"Podcast section included: {'YES' if has_podcast else 'NO'}")
 
-    # Total Delivery Impressions from Performance Report (for difference calculation)
+    # Total Delivery Impressions from Performance Report
     total_delivery_imps = float(pd.to_numeric(df_main["Delivery Impressions"], errors="coerce").fillna(0).sum())
 
     log("Reading Creative Level data starting from row 9 ...")
@@ -807,6 +879,33 @@ def build_report(file_bytes, currency_choice="1", gam_bytes=None, log=print):
         log(f"Difference (Delivery - Ad server):         {difference:,.0f}")
     else:
         log("GAM file not provided – skipping Delivery vs Ad server impressions comparison.")
+
+    # ---------- Date range match check ----------
+    # Get SOURCE Report Start / End Date from header
+    src_wb_temp = load_workbook(src(), data_only=True)
+    src_ws_temp = src_wb_temp["Performance Report"]
+    source_start = header_label_value(src_ws_temp, "Report Start Date")
+    source_end = header_label_value(src_ws_temp, "Report End Date")
+    src_wb_temp.close()
+
+    source_start_d = parse_date_flexible(source_start)
+    source_end_d = parse_date_flexible(source_end)
+
+    gam_start_d, gam_end_d = extract_gam_date_range(gam_bytes, log=log)
+
+    if gam_bytes is not None and source_start_d and source_end_d and gam_start_d and gam_end_d:
+        match = (source_start_d == gam_start_d) and (source_end_d == gam_end_d)
+        log(f"SOURCE Report Start Date : {source_start_d}")
+        log(f"SOURCE Report End Date   : {source_end_d}")
+        log(f"GAM Date range           : {gam_start_d} to {gam_end_d}")
+        log(f"GAM report and DV reports date range matches : {'Yes' if match else 'No'}")
+    elif gam_bytes is not None:
+        log("Could not fully compare date ranges (missing start/end on one side).")
+        log(f"SOURCE Start: {source_start_d}, SOURCE End: {source_end_d}")
+        log(f"GAM Start: {gam_start_d}, GAM End: {gam_end_d}")
+        log("GAM report and DV reports date range matches : No")
+    else:
+        log("GAM file not provided – date range match check skipped.")
 
     # ---------- Build Excel workbook ----------
     src_wb = load_workbook(src())
@@ -1281,11 +1380,24 @@ st.markdown(
     div[data-testid="stHorizontalBlock"] > div[data-testid="column"]:first-child label p {
         color: #FFE500 !important;
     }
-    div[data-testid="stFileUploader"] section { background: #111; border: 1px solid #FFE500; }
+    /* Make file uploader labels BLACK and visible */
     div[data-testid="stFileUploader"] label,
+    div[data-testid="stFileUploader"] label p,
     div[data-testid="stFileUploader"] span,
-    div[data-testid="stFileUploader"] small { color: #FFE500 !important; font-weight: 700 !important; }
-    div[data-baseweb="select"] > div { background: #000; color: #FFE500; border-color: #000; font-weight: 700; }
+    div[data-testid="stFileUploader"] small {
+        color: #000000 !important;
+        font-weight: 700 !important;
+    }
+    div[data-testid="stFileUploader"] section {
+        background: #111;
+        border: 1px solid #FFE500;
+    }
+    div[data-baseweb="select"] > div {
+        background: #000;
+        color: #FFE500;
+        border-color: #000;
+        font-weight: 700;
+    }
     .stButton > button, .stDownloadButton > button {
         background: #FFE500; color: #000; font-weight: 800; border: 2px solid #FFE500;
         border-radius: 999px; letter-spacing: 0.08em; width: 100%;
@@ -1368,7 +1480,7 @@ if generate:
             st.session_state["log_text"] += f"ERROR: {exc}"
 
 with right:
-    st.text_area("Final print output", value=st.session_state["log_text"], height=380, label_visibility="collapsed")
+    st.text_area("Final print output", value=st.session_state["log_text"], height=420, label_visibility="collapsed")
     result = st.session_state.get("result")
     if result:
         st.download_button(
