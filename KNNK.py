@@ -343,7 +343,117 @@ def paint_black_columns(ws, header_row, data_start, data_end, column_names):
             cell.alignment = Alignment(horizontal="center", vertical="center")
 
 
-def build_report(file_bytes, currency_choice="1", log=print):
+def compute_creative_ctr(df):
+    """
+    Rule-based CTR for Creative Level Breakdown:
+    - If Third Party Impressions and Third Party Clicks have no data → Clicks / Delivered Impressions
+    - Otherwise → Third Party Clicks / Third Party Impressions
+    """
+    tp_imps = pd.to_numeric(df.get("Third Party Impressions", 0), errors="coerce").fillna(0)
+    tp_clicks = pd.to_numeric(df.get("Third Party Clicks", 0), errors="coerce").fillna(0)
+    clicks = pd.to_numeric(df.get("Clicks", 0), errors="coerce").fillna(0)
+    delivered = pd.to_numeric(df.get("Delivered Impressions", 0), errors="coerce").fillna(0)
+
+    # "has data" = either metric is non-zero
+    has_tp_data = (tp_imps > 0) | (tp_clicks > 0)
+
+    ctr = np.where(
+        has_tp_data,
+        safe_ratio_zero(tp_clicks, tp_imps),
+        safe_ratio_zero(clicks, delivered),
+    )
+    return pd.Series(ctr, index=df.index)
+
+
+def process_gam_file(gam_bytes, log=print):
+    """
+    Process GAM export and return three DataFrames:
+    Device, Country, Region
+    Expected columns (flexible matching):
+      - Device category / Device Category / Device
+      - Country
+      - Region
+      - Ad server impressions → Impressions
+      - Ad server clicks → Clicks
+    """
+    empty_device = pd.DataFrame({"Device": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
+    empty_country = pd.DataFrame({"Country": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
+    empty_region = pd.DataFrame({"Region": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
+
+    if gam_bytes is None:
+        log("No GAM file provided – Device / Country / Region sheets will be empty placeholders.")
+        return empty_device, empty_country, empty_region
+
+    try:
+        # Try first sheet; most GAM exports are single-sheet
+        df = pd.read_excel(io.BytesIO(gam_bytes), sheet_name=0)
+        df = clean_column_names(df)
+        df = df.dropna(how="all")
+    except Exception as exc:
+        log(f"Could not read GAM file: {exc}")
+        return empty_device, empty_country, empty_region
+
+    log(f"GAM file loaded – columns found: {list(df.columns)}")
+
+    # Flexible column detection
+    device_col = first_existing_column(df, [
+        "Device category", "Device Category", "Device", "Device Type", "device_category"
+    ])
+    country_col = first_existing_column(df, [
+        "Country", "Country name", "Country Name", "Geo country", "country"
+    ])
+    region_col = first_existing_column(df, [
+        "Region", "Region name", "Region Name", "Geo region", "region"
+    ])
+    imps_col = first_existing_column(df, [
+        "Ad server impressions", "Ad server Impressions", "Ad Server Impressions",
+        "Impressions", "Total impressions", "Ad impressions"
+    ])
+    clicks_col = first_existing_column(df, [
+        "Ad server clicks", "Ad server Clicks", "Ad Server Clicks",
+        "Clicks", "Total clicks", "Ad clicks"
+    ])
+
+    if imps_col is None or clicks_col is None:
+        log("GAM file is missing Ad server impressions / Ad server clicks columns.")
+        return empty_device, empty_country, empty_region
+
+    # Clean metrics
+    df[imps_col] = clean_and_convert_numeric(df[imps_col]).fillna(0)
+    df[clicks_col] = clean_and_convert_numeric(df[clicks_col]).fillna(0)
+
+    def build_dimension_df(dim_col, dim_name):
+        if dim_col is None or dim_col not in df.columns:
+            log(f"Column for {dim_name} not found – leaving sheet empty.")
+            return pd.DataFrame({dim_name: [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0.0] * 5})
+
+        grouped = (
+            df.groupby(dim_col, dropna=False, as_index=False)
+            .agg({imps_col: "sum", clicks_col: "sum"})
+            .rename(columns={dim_col: dim_name, imps_col: "Impressions", clicks_col: "Clicks"})
+        )
+        grouped = grouped[grouped[dim_name].notna() & (grouped[dim_name].astype(str).str.strip() != "")]
+        grouped["CTR"] = safe_ratio_zero(grouped["Clicks"], grouped["Impressions"])
+
+        # Total row
+        total = {
+            dim_name: "Total",
+            "Impressions": grouped["Impressions"].sum(),
+            "Clicks": grouped["Clicks"].sum(),
+        }
+        total["CTR"] = safe_ratio_zero(total["Clicks"], total["Impressions"])
+        grouped = pd.concat([grouped, pd.DataFrame([total])], ignore_index=True)
+        return grouped[[dim_name, "Impressions", "Clicks", "CTR"]]
+
+    df_device = build_dimension_df(device_col, "Device")
+    df_country = build_dimension_df(country_col, "Country")
+    df_region = build_dimension_df(region_col, "Region")
+
+    log(f"GAM processing complete – Device rows: {len(df_device)-1}, Country: {len(df_country)-1}, Region: {len(df_region)-1}")
+    return df_device, df_country, df_region
+
+
+def build_report(file_bytes, currency_choice="1", gam_bytes=None, log=print):
     def src():
         return io.BytesIO(file_bytes)
 
@@ -425,9 +535,10 @@ def build_report(file_bytes, currency_choice="1", log=print):
     has_vcpm = bool(line_item_lower.str.contains("vcpm", regex=False, na=False).any())
     log(f"VCPM detected: {'YES' if has_vcpm else 'NO'}")
 
-    special_mask = line_item_lower.str.match(r"^\(\d+\)", na=False)
-    df_main_raw = df_raw[~special_mask].copy()
-    df_special_raw = df_raw[special_mask].copy()
+    # Podcast rows = line items that start with (digits)
+    podcast_mask = line_item_lower.str.match(r"^\(\d+\)", na=False)
+    df_main_raw = df_raw[~podcast_mask].copy()
+    df_podcast_raw = df_raw[podcast_mask].copy()
 
     main_columns = [
         "Proposal ID", "Proposal Name", "Campaign Start", "Campaign End",
@@ -447,7 +558,7 @@ def build_report(file_bytes, currency_choice="1", log=print):
         "Campaign Budget Delivered", "Campaign Budget Remaining", "Campaign Length",
     ])
 
-    special_columns = [
+    podcast_columns = [
         "Proposal ID", "Proposal Name", "Campaign Start", "Campaign End",
         "Line Item ID", "Line Item Name", "Contracted Impressions",
         "Delivery Impressions", "Third Party Impressions", "Billable Impressions",
@@ -498,9 +609,9 @@ def build_report(file_bytes, currency_choice="1", log=print):
                 df[col] = np.nan
         return df[main_columns].copy()
 
-    def prepare_special(df):
+    def prepare_podcast(df):
         if df.empty:
-            return pd.DataFrame(columns=special_columns)
+            return pd.DataFrame(columns=podcast_columns)
         df = format_date_columns(df.copy())
         for col in ["Contracted Impressions", "Delivery Impressions", "Clicks",
                     "Third Party Impressions", "Third Party Clicks"]:
@@ -522,13 +633,13 @@ def build_report(file_bytes, currency_choice="1", log=print):
         df.loc[cpd_mask, "Contracted Rate"] = np.where(
             cpd_length.notna() & cpd_length.ne(0), cpd_cost / cpd_length, np.nan
         )
-        for col in special_columns:
+        for col in podcast_columns:
             if col not in df.columns:
                 df[col] = np.nan
-        return df[special_columns].copy()
+        return df[podcast_columns].copy()
 
     df_main = prepare_main(df_main_raw)
-    df_special = prepare_special(df_special_raw)
+    df_podcast = prepare_podcast(df_podcast_raw)
 
     def create_main_total(df):
         total = {col: np.nan for col in main_columns}
@@ -554,8 +665,8 @@ def build_report(file_bytes, currency_choice="1", log=print):
         total["Campaign Length"] = pd.to_numeric(df["Campaign Length"], errors="coerce").max()
         return pd.DataFrame([total], columns=main_columns)
 
-    def create_special_total(df):
-        total = {col: np.nan for col in special_columns}
+    def create_podcast_total(df):
+        total = {col: np.nan for col in podcast_columns}
         total["Line Item Name"] = "Total"
         for col in [
             "Contracted Impressions", "Delivery Impressions", "Billable Impressions",
@@ -566,16 +677,16 @@ def build_report(file_bytes, currency_choice="1", log=print):
         total["CTR"] = np.nan  # keep user-uploaded only; no total calculation
         total["Delivery"] = np.nan
         total["Campaign Length"] = pd.to_numeric(df["Campaign Length"], errors="coerce").max()
-        return pd.DataFrame([total], columns=special_columns)
+        return pd.DataFrame([total], columns=podcast_columns)
 
     df_main_final = pd.concat([df_main, create_main_total(df_main)], ignore_index=True)
-    if not df_special.empty:
-        df_special_final = pd.concat([df_special, create_special_total(df_special)], ignore_index=True)
-        has_special = True
+    if not df_podcast.empty:
+        df_podcast_final = pd.concat([df_podcast, create_podcast_total(df_podcast)], ignore_index=True)
+        has_podcast = True
     else:
-        df_special_final = pd.DataFrame(columns=special_columns)
-        has_special = False
-    log(f"Special section included: {'YES' if has_special else 'NO'}")
+        df_podcast_final = pd.DataFrame(columns=podcast_columns)
+        has_podcast = False
+    log(f"Podcast section included: {'YES' if has_podcast else 'NO'}")
 
     log("Reading Creative Level data starting from row 9 ...")
     df_creative_original = pd.read_excel(src(), sheet_name="Creative Level", header=8)
@@ -631,8 +742,11 @@ def build_report(file_bytes, currency_choice="1", log=print):
     df_creative["Line Item Name"] = df_creative["Line Item Name"].astype("string").str.strip()
     df_creative["Creative Name"] = df_creative["Creative Name"].astype("string").str.strip()
     df_creative["Report Start"] = pd.to_datetime(df_creative["Report Start"], errors="coerce").dt.date
+
+    # Initial CTR (will be recalculated after groupby with the new rule)
     df_creative["CTR"] = safe_ratio_zero(df_creative["Clicks"], df_creative["Delivered Impressions"])
     df_creative["Video Completions Rate"] = safe_ratio_zero(df_creative["Video Completions"], df_creative["Video Starts"])
+
     creative_name_text = df_creative["Creative Name"].astype("string").str.strip()
     invalid_creative_names = {"", "nan", "none", "null", "<na>", "na", "n/a"}
     valid_mask = creative_name_text.notna() & ~creative_name_text.str.lower().isin(invalid_creative_names)
@@ -643,7 +757,9 @@ def build_report(file_bytes, currency_choice="1", log=print):
         "Video Starts", "Video 25", "Video 50", "Video 75", "Video Completions", "Campaign Budget Delivered",
     ]
     df_creative = df_creative.groupby(group_columns, as_index=False, dropna=False, sort=False)[sum_metric_columns].sum()
-    df_creative["CTR"] = safe_ratio_zero(df_creative["Clicks"], df_creative["Delivered Impressions"])
+
+    # === NEW RULE-BASED CTR ===
+    df_creative["CTR"] = compute_creative_ctr(df_creative)
     df_creative["Video Completions Rate"] = safe_ratio_zero(df_creative["Video Completions"], df_creative["Video Starts"])
     df_creative = df_creative[creative_columns].copy()
 
@@ -654,7 +770,9 @@ def build_report(file_bytes, currency_choice="1", log=print):
         total["Creative Name"] = "Total"
         for col in sum_metric_columns:
             total[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).sum()
-        total["CTR"] = safe_ratio_zero(total["Clicks"], total["Delivered Impressions"])
+        # Apply same rule-based CTR for Total row
+        total_df = pd.DataFrame([total])
+        total["CTR"] = compute_creative_ctr(total_df).iloc[0]
         total["Video Completions Rate"] = safe_ratio_zero(total["Video Completions"], total["Video Starts"])
         return pd.DataFrame([total], columns=creative_columns)
 
@@ -662,20 +780,19 @@ def build_report(file_bytes, currency_choice="1", log=print):
     df_creative_final = missing_values_to_zero(df_creative_final)
     total_row_mask = df_creative_final["Creative Name"].astype(str).str.strip().str.lower().eq("total")
     df_creative_final.loc[total_row_mask, ["Report Start", "Line Item Name"]] = ""
-    df_creative_final.loc[total_row_mask, "CTR"] = safe_ratio_zero(
-        df_creative_final.loc[total_row_mask, "Clicks"],
-        df_creative_final.loc[total_row_mask, "Delivered Impressions"],
-    )
+    # Re-apply rule-based CTR on total just to be safe
+    df_creative_final.loc[total_row_mask, "CTR"] = compute_creative_ctr(df_creative_final.loc[total_row_mask]).values
     df_creative_final.loc[total_row_mask, "Video Completions Rate"] = safe_ratio_zero(
         df_creative_final.loc[total_row_mask, "Video Completions"],
         df_creative_final.loc[total_row_mask, "Video Starts"],
     )
     df_creative_final = df_creative_final[creative_columns].copy()
-    log("Creative Level breakdown aggregation completed.")
+    log("Creative Level breakdown aggregation completed (rule-based CTR applied).")
 
-    df_device = pd.DataFrame({"Device": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0] * 5})
-    df_country = pd.DataFrame({"Country": [""] * 5, "Impressions": [0] * 5, "Clicks": [0] * 5, "CTR": [0] * 5})
+    # ---------- GAM processing ----------
+    df_device, df_country, df_region = process_gam_file(gam_bytes, log=log)
 
+    # ---------- Build Excel workbook ----------
     src_wb = load_workbook(src())
     src_ws = src_wb["Performance Report"]
     src_wb_values = load_workbook(src(), data_only=True)
@@ -797,14 +914,14 @@ def build_report(file_bytes, currency_choice="1", log=print):
         max_columns=["Campaign Length"],
         sumif_rules=main_sumif_rules,
     )
-    if has_special:
-        special_start = main_data_end + 4
-        write_dataframe(ws, df_special_final, start_row=special_start)
-        special_header_row = special_start
-        special_data_start = special_start + 1
-        special_data_end = special_start + len(df_special_final)
+    if has_podcast:
+        podcast_start = main_data_end + 4
+        write_dataframe(ws, df_podcast_final, start_row=podcast_start)
+        podcast_header_row = podcast_start
+        podcast_data_start = podcast_start + 1
+        podcast_data_end = podcast_start + len(df_podcast_final)
         apply_excel_totals(
-            ws, header_row=special_header_row, data_start=special_data_start, data_end=special_data_end,
+            ws, header_row=podcast_header_row, data_start=podcast_data_start, data_end=podcast_data_end,
             sum_columns=[
                 "Contracted Impressions", "Delivery Impressions", "Billable Impressions",
                 "Clicks", "Third Party Impressions", "Third Party Clicks",
@@ -822,14 +939,20 @@ def build_report(file_bytes, currency_choice="1", log=print):
             ws_bd, header_row=1, data_start=2, data_end=1 + len(df_creative_final),
             sum_columns=sum_metric_columns,
             ratio_pairs=[
+                # Note: CTR is already rule-based in the data; Excel formula here is only a fallback for the Total row
                 ("CTR", "Clicks", "Delivered Impressions"),
                 ("Video Completions Rate", "Video Completions", "Video Starts"),
             ],
         )
+
+    # Device / Country / Region sheets
     ws_dev = wb.create_sheet("Device")
     write_dataframe(ws_dev, df_device, start_row=1)
     ws_cty = wb.create_sheet("Country")
     write_dataframe(ws_cty, df_country, start_row=1)
+    ws_reg = wb.create_sheet("Region")
+    write_dataframe(ws_reg, df_region, start_row=1)
+
     src_wb.close()
     src_wb_values.close()
 
@@ -860,7 +983,6 @@ def build_report(file_bytes, currency_choice="1", log=print):
                     cell.font = black_font
                     cell.alignment = Alignment(horizontal="left", vertical="center")
                     cell.border = table_border
-            # Set data row height to 25
             ws.row_dimensions[row_num].height = 25
         if has_total_row:
             header_map_temp = {cell.value: cell.column for cell in ws[header_row] if cell.value is not None}
@@ -879,7 +1001,6 @@ def build_report(file_bytes, currency_choice="1", log=print):
                 cell.font = total_font
                 cell.border = table_border
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            # Set total row height to 25 as well
             ws.row_dimensions[data_end].height = 25
         header_map = {cell.value: cell.column for cell in ws[header_row] if cell.value is not None}
         for col_name in integer_columns:
@@ -952,9 +1073,9 @@ def build_report(file_bytes, currency_choice="1", log=print):
         if col_name in header_map:
             for r in range(main_data_start, main_data_end + 1):
                 ws.cell(row=r, column=header_map[col_name]).number_format = "0.00%"
-    if has_special:
+    if has_podcast:
         format_table(
-            ws=ws, header_row=special_header_row, data_start=special_data_start, data_end=special_data_end,
+            ws=ws, header_row=podcast_header_row, data_start=podcast_data_start, data_end=podcast_data_end,
             percentage_columns=["Delivery", "CTR"],
             integer_columns=[
                 "Contracted Impressions", "Delivery Impressions", "Billable Impressions",
@@ -970,13 +1091,13 @@ def build_report(file_bytes, currency_choice="1", log=print):
             ],
             wide_columns={"Proposal Name": 45, "Line Item Name": 55}, has_total_row=True,
         )
-        special_header_map = {cell.value: cell.column for cell in ws[special_header_row] if cell.value is not None}
+        podcast_header_map = {cell.value: cell.column for cell in ws[podcast_header_row] if cell.value is not None}
         for col_name in ["Delivery", "CTR"]:
-            if col_name in special_header_map:
-                for r in range(special_data_start, special_data_end + 1):
-                    ws.cell(row=r, column=special_header_map[col_name]).number_format = "0.00%"
+            if col_name in podcast_header_map:
+                for r in range(podcast_data_start, podcast_data_end + 1):
+                    ws.cell(row=r, column=podcast_header_map[col_name]).number_format = "0.00%"
 
-    # Creative Level (raw) formatting + row height 25
+    # Creative Level (raw) formatting
     ws_cl.sheet_view.showGridLines = False
     for col in range(1, ws_cl.max_column + 1):
         cell = ws_cl.cell(row=1, column=col)
@@ -1004,7 +1125,7 @@ def build_report(file_bytes, currency_choice="1", log=print):
         ws_cl.column_dimensions[letter].width = min(max(max_len + 2, 12), 45)
     ws_cl.row_dimensions[1].height = 30
 
-    # Creative Level breakdown formatting + row height 15
+    # Creative Level breakdown formatting
     ws_bd.sheet_view.showGridLines = False
     breakdown_header_map = {cell.value: cell.column for cell in ws_bd[1] if cell.value is not None}
     for col in range(1, ws_bd.max_column + 1):
@@ -1064,39 +1185,46 @@ def build_report(file_bytes, currency_choice="1", log=print):
             ws_bd.column_dimensions[get_column_letter(breakdown_header_map[col_name])].width = 45
     ws_bd.row_dimensions[1].height = 30
 
-    # Device & Country sheets – row height 15
-    for sheet in [ws_dev, ws_cty]:
+    # Device, Country & Region sheets formatting
+    def format_dimension_sheet(sheet, dim_name):
         sheet.sheet_view.showGridLines = False
+        max_row = sheet.max_row
+        # Header
         for c in range(1, 5):
             cell = sheet.cell(row=1, column=c)
             cell.fill = header_fill
             cell.font = header_font
             cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             cell.border = table_border
-        for r in range(2, 7):
+        # Data rows
+        for r in range(2, max_row + 1):
+            is_total = str(sheet.cell(row=r, column=1).value).strip().lower() == "total"
             for c in range(1, 5):
                 cell = sheet.cell(row=r, column=c)
                 cell.border = table_border
-                cell.fill = white_fill
-                cell.font = black_font
+                cell.fill = total_fill if is_total else white_fill
+                cell.font = total_font if is_total else black_font
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             sheet.cell(row=r, column=2).number_format = "#,##0"
             sheet.cell(row=r, column=3).number_format = "#,##0"
-            ctr_cell = sheet.cell(row=r, column=4)
-            ctr_cell.value = f"=IF(B{r}=0,0,C{r}/B{r})"
-            ctr_cell.number_format = "0.00%"
+            # CTR already calculated; keep number format
+            sheet.cell(row=r, column=4).number_format = "0.00%"
             sheet.row_dimensions[r].height = 15
-        sheet.column_dimensions["A"].width = 18
+        sheet.column_dimensions["A"].width = 22
         sheet.column_dimensions["B"].width = 15
         sheet.column_dimensions["C"].width = 12
         sheet.column_dimensions["D"].width = 12
         sheet.row_dimensions[1].height = 30
 
+    format_dimension_sheet(ws_dev, "Device")
+    format_dimension_sheet(ws_cty, "Country")
+    format_dimension_sheet(ws_reg, "Region")
+
     buffer = io.BytesIO()
     wb.save(buffer)
     output_bytes = buffer.getvalue()
     check_wb = load_workbook(io.BytesIO(output_bytes), read_only=True)
-    expected = ["Performance Report", "Creative Level", "Creative Level breakdown", "Device", "Country"]
+    expected = ["Performance Report", "Creative Level", "Creative Level breakdown", "Device", "Country", "Region"]
     missing = [s for s in expected if s not in check_wb.sheetnames]
     check_wb.close()
     if missing:
@@ -1105,11 +1233,15 @@ def build_report(file_bytes, currency_choice="1", log=print):
     log("Header block (rows 1-8 + logo) copied from source file")
     log("Report Proposal Name / ID filled only if source is blank")
     log("Delivery column = user-uploaded values only")
-    log("CTR column = user-uploaded values only (no calculation)")
+    log("CTR column (Performance) = user-uploaded values only (no calculation)")
+    log("Creative Level CTR = rule-based (TP when available, else Clicks/Delivered)")
     log(f"Download name: {download_name}")
     return output_bytes, download_name, df_creative_final
 
 
+# ============================================================
+# STREAMLIT UI
+# ============================================================
 st.set_page_config(page_title="Performance Report", layout="wide", initial_sidebar_state="collapsed")
 st.markdown(
     """
@@ -1176,7 +1308,7 @@ with left:
         """
         <div class="panel">
             <h2>BUILD THE REPORT</h2>
-            <p>Upload the source workbook. Choose the currency, then build.</p>
+            <p>Upload the source workbook and (optionally) the GAM file. Choose the currency, then build.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1188,6 +1320,7 @@ with left:
         index=0,
     )
     uploaded_file = st.file_uploader("SOURCE WORKBOOK", type=["xlsx", "xlsm"])
+    gam_file = st.file_uploader("GAM FILE UPLOAD", type=["xlsx", "xlsm", "csv"])
     generate = st.button("BUILD REPORT")
 
 with right:
@@ -1201,13 +1334,17 @@ if "log_text" not in st.session_state:
 if generate:
     if uploaded_file is None:
         st.session_state["result"] = None
-        st.session_state["log_text"] = "Upload an Excel file before building the report."
+        st.session_state["log_text"] = "Upload the SOURCE WORKBOOK before building the report."
     else:
         logs = []
         try:
             with st.spinner("Building report..."):
+                gam_bytes = gam_file.getvalue() if gam_file is not None else None
                 out_bytes, out_name, _preview = build_report(
-                    uploaded_file.getvalue(), currency_choice, log=logs.append
+                    uploaded_file.getvalue(),
+                    currency_choice,
+                    gam_bytes=gam_bytes,
+                    log=logs.append,
                 )
             st.session_state["result"] = {"bytes": out_bytes, "name": out_name}
             st.session_state["log_text"] = "\n".join(str(line) for line in logs) or "No output."
